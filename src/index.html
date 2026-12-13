@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Chat</title>
+<ul id="log"></ul>
+<form id="form">
+  <input id="msg" autocomplete="off" placeholder="Message">
+  <button>Send</button>
+</form>
+<script>
+  const name = prompt("Your name?") || "anonymous";
+  const room = prompt("Room to join?") || "default";
+  const ws = new WebSocket(`ws://${location.host}/ws/${room}`);
+  const add = (text) => {
+    const li = document.createElement("li");
+    li.textContent = text;
+    log.append(li);
+  };
+  ws.onopen = () => ws.send(name);
+  ws.onmessage = (e) => add(e.data);
+  ws.onclose = () => add("Disconnected");
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    if (!msg.value || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(msg.value);
+    add(`You: ${msg.value}`);
+    msg.value = "";
+  };
+</script>
