@@ -1,26 +1,27 @@
-use std::{net::SocketAddr};
+use std::{net::SocketAddr, sync::Arc};
 
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        ConnectInfo, State, Path,
+        ConnectInfo, Path, State,
     },
     response::{Html, IntoResponse},
     routing::get,
     Router,
 };
+use dashmap::DashMap;
 use tokio::sync::broadcast::{self, error::RecvError};
 
-type Tx = broadcast::Sender<(SocketAddr, String, String)>;
+type Rooms = Arc<DashMap<String, broadcast::Sender<(SocketAddr, String)>>>;
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
-    let (tx, _) = broadcast::channel(100);
+    let rooms: Rooms = Arc::new(DashMap::new());
 
     let app = Router::new()
         .route("/", get(|| async { Html(include_str!("index.html")) }))
         .route("/ws/{room}", get(ws_handler))
-        .with_state(tx);
+        .with_state(rooms);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
     println!("Open http://127.0.0.1:8080");
@@ -36,29 +37,35 @@ async fn main() -> std::io::Result<()> {
 async fn ws_handler(
     ws: WebSocketUpgrade,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    State(tx): State<Tx>,
     Path(room): Path<String>,
+    State(rooms): State<Rooms>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, addr, tx, room))
+    ws.on_upgrade(move |socket| handle_socket(socket, addr, room, rooms))
 }
 
 // Runs once per client, in its own task
-async fn handle_socket(mut socket: WebSocket, addr: SocketAddr, tx: Tx, room:String ) {
+async fn handle_socket(mut socket: WebSocket, addr: SocketAddr, room: String, rooms: Rooms) {
     // The first text message is the username
     let username = match socket.recv().await {
         Some(Ok(Message::Text(name))) => name.trim().to_string(),
         _ => return,
     };
 
-    let mut rx = tx.subscribe();
-    let _ = tx.send((addr, room.clone(), format!("{username} joined")));
+    // Find this room or create it, then subscribe to it
+    let (tx, mut rx) = {
+        let entry = rooms
+            .entry(room.clone())
+            .or_insert_with(|| broadcast::channel(100).0);
+        (entry.clone(), entry.subscribe())
+    }; // the map lock is released here, before any .await
+    let _ = tx.send((addr, format!("{username} joined")));
 
     loop {
         tokio::select! {
             // My client sent something
             incoming = socket.recv() => match incoming {
                 Some(Ok(Message::Text(text))) => {
-                    let _ = tx.send((addr, room.clone(), format!("{username}: {text}")));
+                    let _ = tx.send((addr, format!("{username}: {text}")));
                 }
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                 Some(Ok(_)) => {} // ping, pong, binary: ignore
@@ -66,8 +73,8 @@ async fn handle_socket(mut socket: WebSocket, addr: SocketAddr, tx: Tx, room:Str
 
             // Someone sent a message to the room
             received = rx.recv() => match received {
-                Ok((from, room_for, text)) => {
-                    if from != addr && room == room_for && socket.send(Message::Text(text.into())).await.is_err() {
+                Ok((from, text)) => {
+                    if from != addr && socket.send(Message::Text(text.into())).await.is_err() {
                         break;
                     }
                 }
@@ -77,5 +84,5 @@ async fn handle_socket(mut socket: WebSocket, addr: SocketAddr, tx: Tx, room:Str
         }
     }
 
-    let _ = tx.send((addr, room, format!("{username} left the group")));
+    let _ = tx.send((addr, format!("{username} left the group")));
 }
