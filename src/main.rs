@@ -1,46 +1,69 @@
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
+use tokio::sync::broadcast::{self, error::RecvError};
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:8080").await?;
     println!("Listening on 127.0.0.1:8080");
 
+    // One channel for the whole room. Each message is (sender's address, text).
+    let (tx, _) = broadcast::channel(100);
+
     loop {
-        let (mut socket, addr) = listener.accept().await?;
+        let (socket, addr) = listener.accept().await?;
         println!("{addr} connected");
 
+        let tx = tx.clone();
+        let mut rx = tx.subscribe();
+        
         tokio::spawn(async move {
-            let mut buf = [0u8; 1024];
-
+            let (reader, mut writer) = socket.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            
+            if writer.write_all(b"Enter your name: ").await.is_err() {
+                return;
+            }
+            let username = match lines.next_line().await {
+                Ok(Some(name)) => name.trim().to_string(),
+                _ => return, // left before giving a name
+            };
+            let joined_message = format!("{username} joined");
+            let _ = tx.send((addr, joined_message));
+            
             loop {
-                let n = match socket.read(&mut buf).await {
-                    Ok(0) => break, // client closed the connection
-                    Ok(n) => n,
-                    Err(e) => {
-                        eprintln!("{addr} read error: {e}");
-                        break;
-                    }
-                };
+                tokio::select! {
+                    // My client typed a line
+                    line = lines.next_line() => match line {
+                        Ok(Some(text)) if text == "quit" => break,
+                        Ok(Some(text)) => {
+                            let _ = tx.send((addr, format!("{username}: {text}")));
+                        }
+                        Ok(None) => break, // client closed the connection
+                        Err(e) => {
+                            eprintln!("{addr} read error: {e}");
+                            break;
+                        }
+                    },
 
-                let received_message = &buf[..n];
-
-                if received_message.trim_ascii() == b"quit" {
-                    break;
-                }
-
-                let message = if received_message.len() <= 3 {
-                    b"less than or equal to 3\n".to_vec()
-                } else {
-                    received_message.to_ascii_uppercase()
-                };
-
-                if let Err(e) = socket.write_all(&message).await {
-                    eprintln!("{addr} write error: {e}");
-                    break;
+                    // Someone sent a message to the room
+                    received = rx.recv() => match received {
+                        Ok((from, text)) => {
+                            if from != addr {
+                                let out = format!("{text}\n");
+                                if writer.write_all(out.as_bytes()).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(RecvError::Lagged(n)) => {
+                            eprintln!("{addr} fell behind, missed {n} messages");
+                        }
+                        Err(RecvError::Closed) => break,
+                    },
                 }
             }
-
+            let _ = tx.send((addr, format!("{username} left the group")));
             println!("{addr} disconnected");
         });
     }
